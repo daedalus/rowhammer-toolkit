@@ -4,6 +4,8 @@
  * Bank detection via DRAMA timing side-channel — no /proc/self/pagemap needed.
  * Same-bank pairs cause measurable DRAM row activation conflicts (~2x slower).
  *
+ * Supports x86_64 and ARM64 architectures.
+ *
  * Build:
  *   gcc -O2 -shared -fPIC -o hammer_core.so hammer_core.c
  */
@@ -14,7 +16,22 @@
 #include <time.h>
 #include <stdio.h>
 
+/* ── Architecture detection ───────────────────────────────────────────── */
+
+#if defined(__x86_64__) || defined(_M_X64)
+    #define ARCH_X86_64 1
+    #define ARCH_ARM64 0
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    #define ARCH_X86_64 0
+    #define ARCH_ARM64 1
+#else
+    #define ARCH_X86_64 0
+    #define ARCH_ARM64 0
+#endif
+
 /* ── Cache primitives ───────────────────────────────────────────────── */
+
+#if ARCH_X86_64
 
 static int has_clflushopt = 0;
 
@@ -25,7 +42,7 @@ static void detect_cpu_features(void) {
     has_clflushopt = (ecx & (1 << 23)) != 0;
 }
 
-static inline void clflush_opt(volatile void *addr) {
+static inline void cache_flush(volatile void *addr) {
     if (has_clflushopt) {
         asm volatile("clflushopt (%0)" :: "r"(addr) : "memory");
     } else {
@@ -35,8 +52,7 @@ static inline void clflush_opt(volatile void *addr) {
 
 static inline void mfence(void) { asm volatile("mfence" ::: "memory"); }
 static inline void lfence(void) { asm volatile("lfence" ::: "memory"); }
-
-/* ── RDTSC timer (sub-ns precision, no syscall) ─────────────────────── */
+static inline void isb(void) { asm volatile("isb" ::: "memory"); }
 
 static inline uint64_t rdtsc(void) {
     uint32_t lo, hi;
@@ -44,8 +60,29 @@ static inline uint64_t rdtsc(void) {
     return ((uint64_t)hi << 32) | lo;
 }
 
-/* ── Timing oracle ──────────────────────────────────────────────────── */
+#elif ARCH_ARM64
 
+static inline void cache_flush(volatile void *addr) {
+    asm volatile("dc ivac, %0" :: "r"(addr) : "memory");
+}
+
+static inline void mfence(void) { asm volatile("dmb sy" ::: "memory"); }
+static inline void lfence(void) { asm volatile("dmb sy" ::: "memory"); }
+static inline void isb(void) { asm volatile("isb" ::: "memory"); }
+
+static inline uint64_t rdtsc(void) {
+    uint64_t t;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+    return t;
+}
+
+#else
+
+#error "Unsupported architecture. Only x86_64 and ARM64 are supported."
+
+#endif
+
+/* ── Timing oracle ──────────────────────────────────────────────────── */
 
 /*
  * time_pair_cycles:
@@ -54,7 +91,7 @@ static inline uint64_t rdtsc(void) {
  *   Different banks → parallel access → fast.
  */
 uint64_t time_pair_cycles(volatile uint8_t *a, volatile uint8_t *b) {
-    clflush_opt(a); clflush_opt(b); mfence(); lfence();
+    cache_flush(a); cache_flush(b); mfence(); lfence();
     uint64_t t0 = rdtsc();
     (void)*a; (void)*b;
     lfence();
@@ -87,7 +124,7 @@ uint64_t hammer_pair(volatile uint8_t *a, volatile uint8_t *b,
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (uint64_t i = 0; i < iterations; i++) {
         (void)*a; (void)*b;
-        clflush_opt(a); clflush_opt(b);
+        cache_flush(a); cache_flush(b);
         mfence();
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -98,7 +135,7 @@ uint64_t hammer_single(volatile uint8_t *a, uint64_t iterations) {
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (uint64_t i = 0; i < iterations; i++) {
-        (void)*a; clflush_opt(a); mfence();
+        (void)*a; cache_flush(a); mfence();
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     return (t1.tv_sec - t0.tv_sec) * 1000000000ULL + (t1.tv_nsec - t0.tv_nsec);
@@ -110,7 +147,7 @@ uint64_t hammer_many(void **addrs, uint32_t n, uint64_t iterations) {
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (uint64_t i = 0; i < iterations; i++) {
         for (uint32_t j = 0; j < n; j++) (void)*(volatile uint8_t *)addrs[j];
-        for (uint32_t j = 0; j < n; j++) clflush_opt(addrs[j]);
+        for (uint32_t j = 0; j < n; j++) cache_flush(addrs[j]);
         mfence();
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);

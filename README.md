@@ -14,7 +14,7 @@ Rootless Rowhammer research toolkit with DRAMA bank targeting. No root required.
 
 - Python 3.8+
 - GCC (for compiling `hammer_core.c`)
-- Linux x86_64 (uses `clflush`, `rdtsc` instructions)
+- Linux x86_64 or ARM64 (uses `clflush`/`dc ivac`, `rdtsc`/`cntvct_el0` instructions)
 
 ## Installation
 
