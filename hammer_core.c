@@ -16,8 +16,21 @@
 
 /* ── Cache primitives ───────────────────────────────────────────────── */
 
-static inline void clflush(volatile void *addr) {
-    asm volatile("clflush (%0)" :: "r"(addr) : "memory");
+static int has_clflushopt = 0;
+
+__attribute__((constructor))
+static void detect_cpu_features(void) {
+    unsigned int eax, ebx, ecx, edx;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+    has_clflushopt = (ecx & (1 << 23)) != 0;
+}
+
+static inline void clflush_opt(volatile void *addr) {
+    if (has_clflushopt) {
+        asm volatile("clflushopt (%0)" :: "r"(addr) : "memory");
+    } else {
+        asm volatile("clflush (%0)" :: "r"(addr) : "memory");
+    }
 }
 
 static inline void mfence(void) { asm volatile("mfence" ::: "memory"); }
@@ -41,7 +54,7 @@ static inline uint64_t rdtsc(void) {
  *   Different banks → parallel access → fast.
  */
 uint64_t time_pair_cycles(volatile uint8_t *a, volatile uint8_t *b) {
-    clflush(a); clflush(b); mfence(); lfence();
+    clflush_opt(a); clflush_opt(b); mfence(); lfence();
     uint64_t t0 = rdtsc();
     (void)*a; (void)*b;
     lfence();
@@ -74,7 +87,7 @@ uint64_t hammer_pair(volatile uint8_t *a, volatile uint8_t *b,
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (uint64_t i = 0; i < iterations; i++) {
         (void)*a; (void)*b;
-        clflush(a); clflush(b);
+        clflush_opt(a); clflush_opt(b);
         mfence();
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -85,7 +98,7 @@ uint64_t hammer_single(volatile uint8_t *a, uint64_t iterations) {
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (uint64_t i = 0; i < iterations; i++) {
-        (void)*a; clflush(a); mfence();
+        (void)*a; clflush_opt(a); mfence();
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     return (t1.tv_sec - t0.tv_sec) * 1000000000ULL + (t1.tv_nsec - t0.tv_nsec);
@@ -97,7 +110,7 @@ uint64_t hammer_many(void **addrs, uint32_t n, uint64_t iterations) {
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (uint64_t i = 0; i < iterations; i++) {
         for (uint32_t j = 0; j < n; j++) (void)*(volatile uint8_t *)addrs[j];
-        for (uint32_t j = 0; j < n; j++) clflush(addrs[j]);
+        for (uint32_t j = 0; j < n; j++) clflush_opt(addrs[j]);
         mfence();
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
