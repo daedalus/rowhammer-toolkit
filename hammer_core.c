@@ -33,14 +33,6 @@ static inline uint64_t rdtsc(void) {
 
 /* ── Timing oracle ──────────────────────────────────────────────────── */
 
-/* Single address: flush → read → measure. Cache miss = DRAM access. */
-uint64_t time_access_cycles(volatile uint8_t *addr) {
-    clflush(addr); mfence(); lfence();
-    uint64_t t0 = rdtsc();
-    (void)*addr;
-    lfence();
-    return rdtsc() - t0;
-}
 
 /*
  * time_pair_cycles:
