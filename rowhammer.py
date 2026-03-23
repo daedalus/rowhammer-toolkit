@@ -1,483 +1,432 @@
 #!/usr/bin/env python3
 """
-rowhammer.py — Full rowhammer research tool
-============================================
+rowhammer.py — rootless rowhammer research tool
+================================================
 
-Architecture:
-  Python layer  → physical address analysis, bank targeting, flip detection
-  C layer (.so) → clflush, tight hammer loop, timing oracle
+Requires NO root. Bank targeting via DRAMA timing side-channel:
+  - Allocate large buffer (mmap)
+  - Measure access latency for candidate address pairs after clflush
+  - Same DRAM bank → row activation conflict → ~2x higher latency
+  - Build conflict graph → extract bank-conflict cliques → aggressors
 
-Requires:
-  - Linux x86-64
-  - Run as root (for /proc/self/pagemap + huge pages)
-  - hammer_core.so compiled alongside (gcc -O2 -shared -fPIC)
+Python layer : buffer allocation, DRAMA graph, aggressor selection, flip scan
+C layer (.so): clflush, rdtsc, hammer loop (timing too tight for pure Python)
 
 Usage:
-  sudo python3 rowhammer.py [--mode double|single] [--iters N] [--size MB]
-                            [--pattern zeros|ones|alt] [--verbose]
+  python3 rowhammer.py [options]
 
-Modes:
-  double  — double-sided hammer (most effective, needs bank pair)
-  single  — single-sided hammer (weaker, no bank info needed)
+Options:
+  --size MB      buffer size (default 256)
+  --samples N    timing samples per pair in DRAMA phase (default 100)
+  --threshold C  conflict threshold in cycles (default 400; auto-calibrate)
+  --probe N      number of pages to probe for conflicts (default 512)
+  --iters N      hammer iterations per pair (default 2_000_000)
+  --pattern      zeros | ones | alt | altinv
+  --mode         double | single | many
+  --pairs N      max aggressor pairs to hammer (default 8)
+  --calibrate    run threshold calibration only, then exit
+  --verbose
 """
 
 import argparse
 import ctypes
 import mmap
 import os
-import struct
+import random
 import sys
 import time
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-# ── Colour output ────────────────────────────────────────────────────────────
+# ── Colours ──────────────────────────────────────────────────────────────────
+R="\033[91m"; G="\033[92m"; Y="\033[93m"; B="\033[94m"; W="\033[1m"; X="\033[0m"
+def info(m): print(f"{B}[*]{X} {m}")
+def ok(m):   print(f"{G}[+]{X} {m}")
+def warn(m): print(f"{Y}[!]{X} {m}")
+def err(m):  print(f"{R}[-]{X} {m}")
+def flip(m): print(f"{W}{R}[FLIP]{X} {m}")
 
-RESET  = "\033[0m"
-RED    = "\033[91m"
-GRN    = "\033[92m"
-YLW    = "\033[93m"
-BLU    = "\033[94m"
-BOLD   = "\033[1m"
+# ── Load hammer_core.so ───────────────────────────────────────────────────────
 
-def info(msg):  print(f"{BLU}[*]{RESET} {msg}")
-def ok(msg):    print(f"{GRN}[+]{RESET} {msg}")
-def warn(msg):  print(f"{YLW}[!]{RESET} {msg}")
-def err(msg):   print(f"{RED}[-]{RESET} {msg}")
-def flip(msg):  print(f"{BOLD}{RED}[FLIP]{RESET} {msg}")
-
-# ── Load hammer_core.so ──────────────────────────────────────────────────────
-
-def load_hammer_core() -> ctypes.CDLL:
-    so_path = Path(__file__).parent / "hammer_core.so"
-    if not so_path.exists():
-        err(f"hammer_core.so not found at {so_path}")
-        err("Build with: gcc -O2 -shared -fPIC -o hammer_core.so hammer_core.c")
+def load_lib() -> ctypes.CDLL:
+    so = Path(__file__).parent / "hammer_core.so"
+    if not so.exists():
+        err(f"hammer_core.so not found — build with:")
+        err("  gcc -O2 -shared -fPIC -o hammer_core.so hammer_core.c")
         sys.exit(1)
-    lib = ctypes.CDLL(str(so_path))
+    lib = ctypes.CDLL(str(so))
 
-    # double_sided_hammer(a, b, iters) -> uint64_t ns
-    lib.double_sided_hammer.restype  = ctypes.c_uint64
-    lib.double_sided_hammer.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64
-    ]
-    # single_sided_hammer(a, iters) -> uint64_t ns
-    lib.single_sided_hammer.restype  = ctypes.c_uint64
-    lib.single_sided_hammer.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    lib.time_access_cycles.restype  = ctypes.c_uint64
+    lib.time_access_cycles.argtypes = [ctypes.c_void_p]
 
-    # scan_for_flips(base, length, expected, flips_out, max_flips) -> uint64_t count
-    lib.scan_for_flips.restype  = ctypes.c_uint64
-    lib.scan_for_flips.argtypes = [
+    lib.time_pair_cycles.restype  = ctypes.c_uint64
+    lib.time_pair_cycles.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
+    lib.measure_pair_median.restype  = ctypes.c_uint64
+    lib.measure_pair_median.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+
+    lib.hammer_pair.restype  = ctypes.c_uint64
+    lib.hammer_pair.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64]
+
+    lib.hammer_single.restype  = ctypes.c_uint64
+    lib.hammer_single.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+
+    lib.hammer_many.restype  = ctypes.c_uint64
+    lib.hammer_many.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64]
+
+    lib.scan_flips.restype  = ctypes.c_uint64
+    lib.scan_flips.argtypes = [
         ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint8,
-        ctypes.POINTER(ctypes.c_uint64), ctypes.c_uint64
+        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_uint64,
     ]
-    # time_access_ns(addr) -> uint64_t
-    lib.time_access_ns.restype  = ctypes.c_uint64
-    lib.time_access_ns.argtypes = [ctypes.c_void_p]
-
     return lib
 
+# ── Buffer allocation ─────────────────────────────────────────────────────────
 
-# ── Physical address resolution ──────────────────────────────────────────────
+PAGE = 4096
 
-PAGE_SIZE = 4096
+def alloc_buffer(size_mb: int):
+    """Allocate anonymous mmap. Try huge pages first (often allowed without root)."""
+    size = size_mb * 1024 * 1024
+    flags = mmap.MAP_ANONYMOUS | mmap.MAP_PRIVATE
+    for try_huge in (True, False):
+        try:
+            f = flags | 0x40000 if try_huge else flags   # 0x40000 = MAP_HUGETLB
+            buf = mmap.mmap(-1, size, f)
+            # fault in all pages
+            buf.write(b'\x00' * size)
+            buf.seek(0)
+            tag = "huge pages" if try_huge else "regular pages"
+            ok(f"Allocated {size_mb} MB ({tag})")
+            return buf, size
+        except (OSError, mmap.error):
+            if try_huge:
+                warn("Huge pages unavailable, falling back to 4K pages")
 
-def virt_to_phys(vaddr: int) -> Optional[int]:
+    err("mmap allocation failed")
+    sys.exit(1)
+
+def buf_ptr(buf) -> int:
+    return ctypes.addressof(ctypes.c_char.from_buffer(buf))
+
+def page_addrs(ptr: int, size: int, stride: int = PAGE) -> list[int]:
+    return [ptr + off for off in range(0, size, stride)]
+
+# ── Threshold auto-calibration ────────────────────────────────────────────────
+
+def calibrate_threshold(lib, addrs: list[int], samples: int = 100) -> int:
     """
-    Read /proc/self/pagemap to convert virtual → physical address.
-    Requires root or appropriate kernel.perf_event_paranoid setting.
-    Returns None if page is not present / access denied.
+    Sample 200 random pairs. Expect a bimodal distribution:
+      low  cluster → different banks (parallel DRAM access)
+      high cluster → same bank (row activation conflict)
+    Threshold = midpoint of the two cluster means.
     """
-    try:
-        with open("/proc/self/pagemap", "rb") as f:
-            page_index = vaddr // PAGE_SIZE
-            f.seek(page_index * 8)
-            entry = f.read(8)
-            if len(entry) < 8:
-                return None
-            val = struct.unpack("<Q", entry)[0]
-            if not (val >> 63 & 1):          # page present bit
-                return None
-            pfn = val & ((1 << 55) - 1)      # bits 0-54
-            return (pfn * PAGE_SIZE) + (vaddr % PAGE_SIZE)
-    except (PermissionError, FileNotFoundError):
-        return None
+    info("Calibrating conflict threshold...")
+    random.shuffle(addrs)
+    probe = addrs[:min(80, len(addrs))]
+
+    latencies = []
+    for i in range(0, len(probe) - 1, 2):
+        t = lib.measure_pair_median(
+            ctypes.c_void_p(probe[i]),
+            ctypes.c_void_p(probe[i+1]),
+            ctypes.c_uint32(samples),
+        )
+        latencies.append(t)
+
+    if not latencies:
+        warn("No latencies collected; using default threshold 400")
+        return 400
+
+    latencies.sort()
+    n = len(latencies)
+    lo_mean = sum(latencies[:n//2]) / (n//2)
+    hi_mean = sum(latencies[n//2:]) / (n - n//2)
+    threshold = int((lo_mean + hi_mean) / 2)
+
+    ok(f"Calibration: low={lo_mean:.0f} cycles  high={hi_mean:.0f} cycles  "
+       f"threshold={threshold} cycles")
+    return threshold
+
+# ── DRAMA conflict graph ──────────────────────────────────────────────────────
+
+@dataclass
+class ConflictGraph:
+    """Adjacency list: addr → set of addrs in same DRAM bank."""
+    edges: dict = field(default_factory=lambda: defaultdict(set))
+
+    def add(self, a: int, b: int):
+        self.edges[a].add(b)
+        self.edges[b].add(a)
+
+    def neighbours(self, a: int) -> set:
+        return self.edges.get(a, set())
+
+    def cliques_of_size(self, k: int) -> list[list[int]]:
+        """Find groups of k mutually conflicting addresses (same bank)."""
+        results = []
+        visited = set()
+        for node, nbrs in self.edges.items():
+            if node in visited:
+                continue
+            group = [node] + [n for n in nbrs if all(n in self.edges[m] for m in [node])]
+            if len(group) >= k:
+                results.append(group[:k])
+                visited.update(group[:k])
+        return results
 
 
-def get_phys_addresses(buf_ptr: int, size: int, stride: int = PAGE_SIZE):
+def build_conflict_graph(lib, addrs: list[int], threshold: int,
+                          samples: int = 100, verbose: bool = False) -> ConflictGraph:
     """
-    Walk mmap'd buffer, resolving physical addresses every `stride` bytes.
-    Returns list of (virt, phys) tuples.
+    Probe O(n²/2) pairs. Mark pairs above threshold as same-bank conflicts.
+    For n=512 pages this is ~130k pairs — do it fast in C (measure_pair_median).
     """
-    addrs = []
-    for offset in range(0, size, stride):
-        virt = buf_ptr + offset
-        phys = virt_to_phys(virt)
-        if phys is not None:
-            addrs.append((virt, phys))
-    return addrs
+    g = ConflictGraph()
+    n = len(addrs)
+    total = n * (n - 1) // 2
+    info(f"Building conflict graph: {n} pages → {total:,} pairs "
+         f"(threshold={threshold} cycles)...")
 
+    conflicts = 0
+    checked = 0
+    t_start = time.monotonic()
 
-# ── DRAM bank geometry ───────────────────────────────────────────────────────
-#
-# DRAM bank is determined by XOR'ing specific physical address bits.
-# The exact function is hardware-dependent. These masks work for many
-# common Intel+DDR3/DDR4 configurations (Sandy Bridge / Ivy Bridge era).
-#
-# References:
-#   DRAMA (Pessl et al., USENIX Security 2016)
-#   Rowhammer.js (Gruss et al.)
+    for i in range(n):
+        for j in range(i + 1, n):
+            t = lib.measure_pair_median(
+                ctypes.c_void_p(addrs[i]),
+                ctypes.c_void_p(addrs[j]),
+                ctypes.c_uint32(samples),
+            )
+            if t >= threshold:
+                g.add(addrs[i], addrs[j])
+                conflicts += 1
+                if verbose:
+                    print(f"  conflict: 0x{addrs[i]:x} ↔ 0x{addrs[j]:x} ({t} cycles)")
+            checked += 1
 
-BANK_MASKS_INTEL = [
-    0x2040,       # bits 6, 13
-    0x44000,      # bits 14, 18
-    0x88000,      # bits 15, 19
-]
+            # Progress every 5s
+            if checked % 500 == 0:
+                elapsed = time.monotonic() - t_start
+                pct = checked / total * 100
+                eta = (elapsed / checked) * (total - checked) if checked else 0
+                print(f"  {pct:5.1f}%  {conflicts} conflicts  ETA {eta:.0f}s    ",
+                      end='\r', flush=True)
 
-def phys_to_bank(phys: int, masks=None) -> int:
-    if masks is None:
-        masks = BANK_MASKS_INTEL
-    bank = 0
-    for i, mask in enumerate(masks):
-        bit = bin(phys & mask).count('1') & 1
-        bank |= bit << i
-    return bank
+    print()
+    ok(f"Graph complete: {conflicts} conflict pairs found")
+    return g
 
-def same_bank(phys_a: int, phys_b: int, masks=None) -> bool:
-    return phys_to_bank(phys_a, masks) == phys_to_bank(phys_b, masks)
-
-def same_row(phys_a: int, phys_b: int, row_bits: int = 13) -> bool:
-    """Two addresses are in the same DRAM row if upper bits match."""
-    row_mask = ~((1 << row_bits) - 1)
-    return (phys_a & row_mask) == (phys_b & row_mask)
-
-
-# ── Aggressor pair selection ─────────────────────────────────────────────────
+# ── Aggressor selection ───────────────────────────────────────────────────────
 
 @dataclass
 class AggressorPair:
-    virt_a: int
-    virt_b: int
-    phys_a: int
-    phys_b: int
-    bank:   int
+    addr_a: int
+    addr_b: int
+    conflict_cycles: int = 0
 
-    @property
-    def row_a(self) -> int:
-        return self.phys_a >> 13
-
-    @property
-    def row_b(self) -> int:
-        return self.phys_b >> 13
+    def __str__(self):
+        return (f"A=0x{self.addr_a:016x} "
+                f"B=0x{self.addr_b:016x} "
+                f"({self.conflict_cycles} cycles)")
 
 
-def find_aggressor_pairs(phys_addrs: list, max_pairs: int = 10) -> list:
+def select_aggressor_pairs(g: ConflictGraph, lib,
+                            samples: int = 50,
+                            max_pairs: int = 8) -> list[AggressorPair]:
     """
-    Find pairs of virtual addresses that map to the same DRAM bank but
-    different rows — ideal aggressors for double-sided rowhammer.
-
-    Strategy: group by bank, then pick pairs two rows apart.
+    From the conflict graph, pick pairs with maximum conflict latency.
+    Highest latency = most row activations = best flip candidates.
+    Higher latency pairs tend to be in opposite DRAM banks straddling a victim row.
     """
-    by_bank: dict = {}
-    for (virt, phys) in phys_addrs:
-        bank = phys_to_bank(phys)
-        by_bank.setdefault(bank, []).append((virt, phys))
+    candidates = []
+    seen = set()
+    for a, nbrs in g.edges.items():
+        for b in nbrs:
+            key = (min(a, b), max(a, b))
+            if key in seen:
+                continue
+            seen.add(key)
+            t = lib.measure_pair_median(
+                ctypes.c_void_p(a), ctypes.c_void_p(b), ctypes.c_uint32(samples)
+            )
+            candidates.append(AggressorPair(a, b, t))
 
-    pairs = []
-    for bank, entries in by_bank.items():
-        # sort by row number
-        entries.sort(key=lambda x: x[1] >> 13)
-        for i in range(len(entries) - 2):
-            va, pa = entries[i]
-            vb, pb = entries[i + 2]          # two rows away → victim in between
-            row_diff = abs((pa >> 13) - (pb >> 13))
-            if row_diff == 2:                # exactly 2 rows apart
-                pairs.append(AggressorPair(va, vb, pa, pb, bank))
-                if len(pairs) >= max_pairs:
-                    return pairs
-    return pairs
+    candidates.sort(key=lambda p: p.conflict_cycles, reverse=True)
+    return candidates[:max_pairs]
 
+# ── Pattern fill ──────────────────────────────────────────────────────────────
 
-# ── Memory allocation ────────────────────────────────────────────────────────
+PATTERNS = {"zeros": 0x00, "ones": 0xFF, "alt": 0x55, "altinv": 0xAA}
 
-HUGEPAGE_SIZE = 2 * 1024 * 1024  # 2 MB
-
-def alloc_buffer(size_bytes: int, try_huge: bool = True):
-    """
-    Allocate an anonymous mmap buffer and lock it to prevent swapping.
-    Tries to use huge pages (2MB) for better physical contiguity.
-    Returns (mmap_obj, ctypes_ptr).
-    """
-    flags = mmap.MAP_ANONYMOUS | mmap.MAP_PRIVATE
-    if try_huge:
-        try:
-            MAP_HUGETLB = 0x40000
-            buf = mmap.mmap(-1, size_bytes, flags | MAP_HUGETLB)
-            ok("Allocated with huge pages (MAP_HUGETLB)")
-        except (OSError, mmap.error):
-            warn("Huge pages unavailable, falling back to regular pages")
-            buf = mmap.mmap(-1, size_bytes, flags)
-    else:
-        buf = mmap.mmap(-1, size_bytes, flags)
-
-    # Lock pages in RAM (prevent swap-out during hammering)
-    try:
-        import ctypes as ct
-        libc = ct.CDLL("libc.so.6", use_errno=True)
-        ptr = ct.c_char_p(ctypes.addressof(ctypes.c_char.from_buffer(buf)))
-        ret = libc.mlock(ptr, size_bytes)
-        if ret == 0:
-            ok("Pages locked in RAM (mlock)")
-        else:
-            warn(f"mlock failed (errno {ctypes.get_errno()}), pages may swap")
-    except Exception as e:
-        warn(f"mlock skipped: {e}")
-
-    return buf
-
-
-def fill_pattern(buf, pattern: str):
-    """Fill buffer with known test pattern for flip detection."""
-    if pattern == "zeros":
-        byte_val = b'\x00'
-    elif pattern == "ones":
-        byte_val = b'\xff'
-    elif pattern == "alt":
-        byte_val = b'\x55'   # 0101 0101
-    else:
-        byte_val = b'\xaa'   # 1010 1010
-
+def fill(buf, size: int, pattern: str) -> int:
+    byte_val = PATTERNS[pattern]
     buf.seek(0)
-    chunk = byte_val * 65536
+    chunk = bytes([byte_val]) * 65536
     written = 0
-    size = buf.seek(0, 2); buf.seek(0)
     while written < size:
-        buf.write(chunk[: size - written])
-        written += len(chunk[: size - written])
+        buf.write(chunk[:size - written])
+        written += min(65536, size - written)
     buf.seek(0)
-    return ord(byte_val)
+    return byte_val
 
-
-# ── Flip detection ───────────────────────────────────────────────────────────
+# ── Flip detection ────────────────────────────────────────────────────────────
 
 @dataclass
 class BitFlip:
-    offset: int          # byte offset in buffer
-    virt:   int          # virtual address
-    phys:   Optional[int]
+    offset: int
+    virt: int
     expected: int
     got: int
 
     @property
-    def flipped_bits(self) -> int:
+    def bits_flipped(self):
         return bin(self.expected ^ self.got).count('1')
 
     def __str__(self):
-        return (
-            f"offset=0x{self.offset:08x} "
-            f"virt=0x{self.virt:016x} "
-            f"phys={'0x{:016x}'.format(self.phys) if self.phys else '???'} "
-            f"0x{self.expected:02x}→0x{self.got:02x} "
-            f"({self.flipped_bits} bit{'s' if self.flipped_bits>1 else ''})"
-        )
+        return (f"offset=0x{self.offset:08x}  virt=0x{self.virt:016x}  "
+                f"0x{self.expected:02x}→0x{self.got:02x}  "
+                f"({self.bits_flipped} bit{'s' if self.bits_flipped>1 else ''})")
 
 
-def scan_flips(lib, buf, buf_ptr: int, expected_byte: int,
-               max_flips: int = 4096) -> list[BitFlip]:
-    buf.seek(0)
-    size = buf.seek(0, 2); buf.seek(0)
-
-    flip_arr = (ctypes.c_uint64 * (max_flips * 2))()
-    count = lib.scan_for_flips(
-        ctypes.c_void_p(buf_ptr),
-        ctypes.c_uint64(size),
-        ctypes.c_uint8(expected_byte),
-        flip_arr,
-        ctypes.c_uint64(max_flips),
+def scan(lib, ptr: int, size: int, expected: int,
+         max_flips: int = 4096) -> list[BitFlip]:
+    off_arr = (ctypes.c_uint64 * max_flips)()
+    val_arr = (ctypes.c_uint8  * max_flips)()
+    count = lib.scan_flips(
+        ctypes.c_void_p(ptr), ctypes.c_uint64(size),
+        ctypes.c_uint8(expected),
+        off_arr, val_arr, ctypes.c_uint64(max_flips),
     )
+    return [
+        BitFlip(int(off_arr[i]), ptr + int(off_arr[i]), expected, int(val_arr[i]))
+        for i in range(count)
+    ]
 
-    flips = []
-    for i in range(count):
-        offset = int(flip_arr[i * 2])
-        got    = int(flip_arr[i * 2 + 1])
-        virt   = buf_ptr + offset
-        phys   = virt_to_phys(virt)
-        flips.append(BitFlip(offset, virt, phys, expected_byte, got))
-    return flips
-
-
-# ── Timing oracle: verify cache eviction works ───────────────────────────────
-
-def verify_clflush(lib, buf, buf_ptr: int, samples: int = 20) -> bool:
-    """
-    Measure access times before/after clflush to confirm cache eviction works.
-    Cache hit ~ <10 ns; cache miss (DRAM) ~ 50-300 ns.
-    """
-    # warm up cache
-    offset = PAGE_SIZE * 2
-    addr = buf_ptr + offset
-
-    times = [lib.time_access_ns(ctypes.c_void_p(addr)) for _ in range(samples)]
-    median_ns = sorted(times)[samples // 2]
-    ok(f"clflush oracle: median access latency = {median_ns} ns "
-       f"({'DRAM miss ✓' if median_ns > 30 else 'cache hit — clflush may not work'})")
-    return median_ns > 30
-
-
-# ── Main hammer routine ───────────────────────────────────────────────────────
-
-@dataclass
-class HammerResult:
-    mode:        str
-    iterations:  int
-    elapsed_ns:  int
-    flips:       list = field(default_factory=list)
-
-    @property
-    def accesses_per_sec(self) -> float:
-        if self.elapsed_ns == 0:
-            return 0.0
-        return self.iterations / (self.elapsed_ns / 1e9)
-
-    def report(self):
-        print()
-        print(f"{'═'*60}")
-        print(f"  Hammer Report  ({self.mode} mode)")
-        print(f"{'═'*60}")
-        print(f"  Iterations : {self.iterations:,}")
-        print(f"  Elapsed    : {self.elapsed_ns/1e6:.1f} ms")
-        print(f"  Throughput : {self.accesses_per_sec:,.0f} accesses/s")
-        print(f"  Bit flips  : {len(self.flips)}")
-        print(f"{'─'*60}")
-        if self.flips:
-            for bf in self.flips:
-                flip(str(bf))
-        else:
-            ok("No bit flips detected (try more iterations or larger buffer)")
-        print(f"{'═'*60}")
-        print()
-
-
-# ── Entry point ───────────────────────────────────────────────────────────────
+# ── Main ──────────────────────────────────────────────────────────────────────
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Rowhammer research tool")
-    p.add_argument("--mode",    choices=["double", "single"], default="double")
-    p.add_argument("--iters",   type=int, default=1_000_000,
-                   help="hammer iterations (default: 1M)")
-    p.add_argument("--size",    type=int, default=64,
-                   help="buffer size in MB (default: 64)")
-    p.add_argument("--pattern", choices=["zeros", "ones", "alt", "altinv"],
-                   default="zeros")
-    p.add_argument("--pairs",   type=int, default=5,
-                   help="max aggressor pairs to test (double mode)")
-    p.add_argument("--verbose", action="store_true")
-    p.add_argument("--no-huge", action="store_true",
-                   help="disable huge page allocation")
+    p = argparse.ArgumentParser(description="Rootless rowhammer — DRAMA bank targeting")
+    p.add_argument("--size",      type=int, default=256,   help="buffer MB (default 256)")
+    p.add_argument("--probe",     type=int, default=512,   help="pages to probe (default 512)")
+    p.add_argument("--samples",   type=int, default=100,   help="timing samples/pair (default 100)")
+    p.add_argument("--threshold", type=int, default=0,     help="conflict cycles (0=auto)")
+    p.add_argument("--iters",     type=int, default=2_000_000, help="hammer iters (default 2M)")
+    p.add_argument("--pairs",     type=int, default=8,     help="max pairs to hammer (default 8)")
+    p.add_argument("--pattern",   choices=list(PATTERNS),  default="zeros")
+    p.add_argument("--mode",      choices=["double","single","many"], default="double")
+    p.add_argument("--calibrate", action="store_true",     help="calibrate only, then exit")
+    p.add_argument("--verbose",   action="store_true")
     return p.parse_args()
 
 
 def main():
     args = parse_args()
 
-    print(f"\n{BOLD}{'━'*60}{RESET}")
-    print(f"{BOLD}  Rowhammer Research Tool — Python+C{RESET}")
-    print(f"{BOLD}{'━'*60}{RESET}\n")
+    print(f"\n{W}{'━'*58}{X}")
+    print(f"{W}  Rowhammer — rootless, DRAMA bank targeting{X}")
+    print(f"{W}{'━'*58}{X}\n")
 
-    # ── Root check ──
-    if os.geteuid() != 0:
-        warn("Not running as root — physical address resolution will fail.")
-        warn("Physical addresses needed for bank targeting.")
-        warn("Continuing with virtual addresses only (single mode forced).")
-        args.mode = "single"
-
-    # ── Load .so ──
-    lib = load_hammer_core()
+    lib = load_lib()
     ok("hammer_core.so loaded")
 
-    # ── Allocate buffer ──
-    size_bytes = args.size * 1024 * 1024
-    info(f"Allocating {args.size} MB buffer...")
-    buf = alloc_buffer(size_bytes, try_huge=not args.no_huge)
+    # ── Allocate ──
+    buf, size = alloc_buffer(args.size)
+    ptr = buf_ptr(buf)
+    info(f"Buffer: 0x{ptr:016x} – 0x{ptr+size:016x}")
 
-    # Get a stable ctypes pointer to the mmap'd memory
-    buf_ptr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
-    info(f"Buffer virtual address: 0x{buf_ptr:016x}")
+    # ── Grab probe pages (spread across buffer) ──
+    all_pages = page_addrs(ptr, size, stride=PAGE)
+    stride2   = max(1, len(all_pages) // args.probe)
+    probe_pages = all_pages[::stride2][:args.probe]
+    info(f"Probe set: {len(probe_pages)} pages (every {stride2 * PAGE // 1024}KB)")
 
-    # ── Fill with test pattern ──
-    expected_byte = fill_pattern(buf, args.pattern)
-    ok(f"Buffer filled with pattern '{args.pattern}' (byte=0x{expected_byte:02x})")
+    # ── Threshold ──
+    threshold = args.threshold or calibrate_threshold(lib, probe_pages, args.samples)
 
-    # ── Verify clflush works ──
-    info("Verifying clflush latency...")
-    verify_clflush(lib, buf, buf_ptr)
+    if args.calibrate:
+        ok(f"Calibration complete. Use --threshold {threshold}")
+        buf.close()
+        return
 
-    # ── Resolve physical addresses ──
-    phys_addrs = []
-    if os.geteuid() == 0:
-        info("Resolving physical addresses via /proc/self/pagemap...")
-        phys_addrs = get_phys_addresses(buf_ptr, size_bytes, stride=PAGE_SIZE)
-        ok(f"Resolved {len(phys_addrs):,} physical pages")
-        if args.verbose:
-            for v, p in phys_addrs[:5]:
-                bank = phys_to_bank(p)
-                print(f"  virt=0x{v:016x} phys=0x{p:016x} bank={bank}")
-            if len(phys_addrs) > 5:
-                print(f"  ... ({len(phys_addrs)-5} more)")
+    # ── DRAMA conflict graph ──
+    g = build_conflict_graph(lib, probe_pages, threshold,
+                             samples=args.samples, verbose=args.verbose)
 
-    # ── Select aggressors ──
-    result = HammerResult(mode=args.mode, iterations=args.iters, elapsed_ns=0)
+    if not g.edges:
+        warn("No bank conflicts detected.")
+        warn("Try: --threshold lower, --probe more pages, or --samples more")
+        warn("Falling back to random pair selection.")
+        # random fallback: just pick pairs far apart in virtual space
+        mid = len(probe_pages) // 2
+        pairs = [AggressorPair(probe_pages[i], probe_pages[i + mid], 0)
+                 for i in range(min(args.pairs, mid))]
+    else:
+        info("Selecting best aggressor pairs...")
+        pairs = select_aggressor_pairs(g, lib, max_pairs=args.pairs)
+        ok(f"Selected {len(pairs)} aggressor pair(s):")
+        for i, p in enumerate(pairs):
+            print(f"  [{i}] {p}")
 
-    if args.mode == "double" and phys_addrs:
-        info("Finding double-sided aggressor pairs (same bank, rows ±2)...")
-        pairs = find_aggressor_pairs(phys_addrs, max_pairs=args.pairs)
-        if not pairs:
-            warn("No aggressor pairs found — falling back to single mode")
-            args.mode = "single"
-        else:
-            ok(f"Found {len(pairs)} aggressor pair(s)")
-            for i, pair in enumerate(pairs):
-                print(f"  Pair {i}: bank={pair.bank} "
-                      f"row_A={pair.row_a} row_B={pair.row_b} "
-                      f"(diff={abs(pair.row_a-pair.row_b)} rows)")
+    # ── Fill buffer ──
+    expected = fill(buf, size, args.pattern)
+    ok(f"Buffer filled: pattern='{args.pattern}' byte=0x{expected:02x}")
 
-            total_ns = 0
-            for i, pair in enumerate(pairs):
-                info(f"Hammering pair {i+1}/{len(pairs)} "
-                     f"({args.iters:,} iterations)...")
-                ns = lib.double_sided_hammer(
-                    ctypes.c_void_p(pair.virt_a),
-                    ctypes.c_void_p(pair.virt_b),
-                    ctypes.c_uint64(args.iters),
-                )
-                total_ns += ns
-                rate = args.iters / (ns / 1e9)
-                info(f"  Done in {ns/1e6:.1f} ms — {rate:,.0f} accesses/s")
+    # ── Hammer ──
+    print()
+    info(f"Hammering {len(pairs)} pair(s) × {args.iters:,} iters each...")
+    total_ns = 0
 
-            result.elapsed_ns = total_ns
+    for i, pair in enumerate(pairs):
+        info(f"  Pair {i+1}/{len(pairs)}: {pair}")
 
-    if args.mode == "single":
-        # Pick a page near the middle of the buffer
-        target_virt = buf_ptr + (size_bytes // 2)
-        info(f"Single-sided hammer at 0x{target_virt:016x} "
-             f"({args.iters:,} iterations)...")
-        ns = lib.single_sided_hammer(
-            ctypes.c_void_p(target_virt),
-            ctypes.c_uint64(args.iters),
-        )
-        result.elapsed_ns = ns
-        info(f"Done in {ns/1e6:.1f} ms — {args.iters/(ns/1e9):,.0f} accesses/s")
+        if args.mode == "double":
+            ns = lib.hammer_pair(
+                ctypes.c_void_p(pair.addr_a),
+                ctypes.c_void_p(pair.addr_b),
+                ctypes.c_uint64(args.iters),
+            )
+        elif args.mode == "single":
+            ns = lib.hammer_single(
+                ctypes.c_void_p(pair.addr_a),
+                ctypes.c_uint64(args.iters),
+            )
+        else:  # many
+            arr = (ctypes.c_void_p * 2)(pair.addr_a, pair.addr_b)
+            ns = lib.hammer_many(arr, ctypes.c_uint32(2), ctypes.c_uint64(args.iters))
 
-    # ── Scan for flips ──
-    info("Scanning buffer for bit flips...")
-    flips = scan_flips(lib, buf, buf_ptr, expected_byte)
-    result.flips = flips
+        total_ns += ns
+        rate = args.iters / (ns / 1e9)
+        ok(f"    done in {ns/1e6:.1f} ms  ({rate:,.0f} accesses/s)")
+
+    # ── Scan ──
+    info("Scanning for bit flips...")
+    flips = scan(lib, ptr, size, expected)
 
     # ── Report ──
-    result.report()
+    print()
+    print(f"{W}{'═'*58}{X}")
+    print(f"{W}  Results{X}")
+    print(f"{'─'*58}")
+    print(f"  Pairs hammered : {len(pairs)}")
+    print(f"  Total iters    : {len(pairs) * args.iters:,}")
+    print(f"  Total time     : {total_ns/1e6:.1f} ms")
+    print(f"  Throughput     : {len(pairs)*args.iters/(total_ns/1e9):,.0f} accesses/s")
+    print(f"  Bit flips      : {len(flips)}")
+    print(f"{'─'*58}")
+    if flips:
+        for bf in flips:
+            flip(str(bf))
+    else:
+        ok("No bit flips detected.")
+        print("  → Try: --iters 5000000, --size 512, --probe 1024")
+        print("  → Or lower --threshold if conflict graph was empty")
+    print(f"{W}{'═'*58}{X}\n")
 
-    # Cleanup
     buf.close()
 
 

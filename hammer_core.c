@@ -1,8 +1,8 @@
 /*
- * hammer_core.c — low-level rowhammer primitives
+ * hammer_core.c — rootless rowhammer primitives
  *
- * Compiled as a shared library (.so) and called from Python via ctypes.
- * Handles: clflush, double-sided hammer loop, timing measurement.
+ * Bank detection via DRAMA timing side-channel — no /proc/self/pagemap needed.
+ * Same-bank pairs cause measurable DRAM row activation conflicts (~2x slower).
  *
  * Build:
  *   gcc -O2 -shared -fPIC -o hammer_core.so hammer_core.c
@@ -14,115 +14,118 @@
 #include <time.h>
 #include <stdio.h>
 
-/* ── Cache flush ────────────────────────────────────────────────────── */
+/* ── Cache primitives ───────────────────────────────────────────────── */
 
-void clflush_addr(volatile void *addr) {
-#if defined(__x86_64__) || defined(__i386__)
+static inline void clflush(volatile void *addr) {
     asm volatile("clflush (%0)" :: "r"(addr) : "memory");
-#else
-    /* ARM: use DC CIVAC or just membarrier — best-effort */
-    asm volatile("" ::: "memory");
-#endif
 }
 
-void mfence(void) {
-    asm volatile("mfence" ::: "memory");
+static inline void mfence(void) { asm volatile("mfence" ::: "memory"); }
+static inline void lfence(void) { asm volatile("lfence" ::: "memory"); }
+
+/* ── RDTSC timer (sub-ns precision, no syscall) ─────────────────────── */
+
+static inline uint64_t rdtsc(void) {
+    uint32_t lo, hi;
+    asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
 }
 
-/* ── Core hammer loop ───────────────────────────────────────────────── */
+/* ── Timing oracle ──────────────────────────────────────────────────── */
 
-/*
- * double_sided_hammer:
- *   aggressor_a, aggressor_b — pointers into the mmap'd buffer
- *   iterations               — number of access pairs
- *
- * Returns: wall-clock ns elapsed.
- */
-uint64_t double_sided_hammer(volatile uint8_t *aggressor_a,
-                              volatile uint8_t *aggressor_b,
-                              uint64_t iterations)
-{
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-
-    for (uint64_t i = 0; i < iterations; i++) {
-        *aggressor_a;                    /* read aggressor A */
-        *aggressor_b;                    /* read aggressor B */
-        clflush_addr(aggressor_a);       /* evict from cache */
-        clflush_addr(aggressor_b);
-        mfence();                        /* serialise memory ops */
-    }
-
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-
-    uint64_t ns = (uint64_t)(t1.tv_sec  - t0.tv_sec)  * 1000000000ULL
-                + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
-    return ns;
+/* Single address: flush → read → measure. Cache miss = DRAM access. */
+uint64_t time_access_cycles(volatile uint8_t *addr) {
+    clflush(addr); mfence(); lfence();
+    uint64_t t0 = rdtsc();
+    (void)*addr;
+    lfence();
+    return rdtsc() - t0;
 }
 
 /*
- * single_sided_hammer — for targets where only one aggressor is known.
+ * time_pair_cycles:
+ *   Flush both → access both → measure total cycles.
+ *   Same DRAM bank  → row conflict → ~2x slower.
+ *   Different banks → parallel access → fast.
  */
-uint64_t single_sided_hammer(volatile uint8_t *aggressor,
-                              uint64_t iterations)
-{
+uint64_t time_pair_cycles(volatile uint8_t *a, volatile uint8_t *b) {
+    clflush(a); clflush(b); mfence(); lfence();
+    uint64_t t0 = rdtsc();
+    (void)*a; (void)*b;
+    lfence();
+    return rdtsc() - t0;
+}
+
+/* Median of N samples (robust against scheduling noise). */
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(uint64_t *)a, y = *(uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+uint64_t measure_pair_median(volatile uint8_t *a, volatile uint8_t *b,
+                              uint32_t samples) {
+    uint64_t *buf = malloc(samples * sizeof(uint64_t));
+    if (!buf) return UINT64_MAX;
+    for (uint32_t i = 0; i < samples; i++)
+        buf[i] = time_pair_cycles(a, b);
+    qsort(buf, samples, sizeof(uint64_t), cmp_u64);
+    uint64_t med = buf[samples / 2];
+    free(buf);
+    return med;
+}
+
+/* ── Hammer loops ───────────────────────────────────────────────────── */
+
+uint64_t hammer_pair(volatile uint8_t *a, volatile uint8_t *b,
+                     uint64_t iterations) {
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-
     for (uint64_t i = 0; i < iterations; i++) {
-        *aggressor;
-        clflush_addr(aggressor);
+        (void)*a; (void)*b;
+        clflush(a); clflush(b);
         mfence();
     }
-
     clock_gettime(CLOCK_MONOTONIC, &t1);
-
-    return (uint64_t)(t1.tv_sec  - t0.tv_sec)  * 1000000000ULL
-         + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
+    return (t1.tv_sec - t0.tv_sec) * 1000000000ULL + (t1.tv_nsec - t0.tv_nsec);
 }
 
-/*
- * scan_for_flips:
- *   base     — start of victim region
- *   length   — byte length to scan
- *   expected — expected byte value (0x00 or 0xFF)
- *   flips    — caller-allocated array for (offset, got) pairs; size 2*max_flips
- *   max_flips
- *
- * Returns: number of bit flips found.
- */
-uint64_t scan_for_flips(volatile uint8_t *base,
-                         uint64_t length,
-                         uint8_t expected,
-                         uint64_t *flips,
-                         uint64_t max_flips)
-{
+uint64_t hammer_single(volatile uint8_t *a, uint64_t iterations) {
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (uint64_t i = 0; i < iterations; i++) {
+        (void)*a; clflush(a); mfence();
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    return (t1.tv_sec - t0.tv_sec) * 1000000000ULL + (t1.tv_nsec - t0.tv_nsec);
+}
+
+/* N-sided hammer — rotates through arbitrary aggressor set. */
+uint64_t hammer_many(void **addrs, uint32_t n, uint64_t iterations) {
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (uint64_t i = 0; i < iterations; i++) {
+        for (uint32_t j = 0; j < n; j++) (void)*(volatile uint8_t *)addrs[j];
+        for (uint32_t j = 0; j < n; j++) clflush(addrs[j]);
+        mfence();
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    return (t1.tv_sec - t0.tv_sec) * 1000000000ULL + (t1.tv_nsec - t0.tv_nsec);
+}
+
+/* ── Flip scanner ───────────────────────────────────────────────────── */
+
+uint64_t scan_flips(volatile uint8_t *base, uint64_t length,
+                    uint8_t expected,
+                    uint64_t *out_offsets, uint8_t *out_values,
+                    uint64_t max_results) {
     uint64_t count = 0;
-    for (uint64_t i = 0; i < length && count < max_flips; i++) {
-        uint8_t val = base[i];
-        if (val != expected) {
-            flips[count * 2    ] = i;
-            flips[count * 2 + 1] = (uint64_t)val;
+    for (uint64_t i = 0; i < length && count < max_results; i++) {
+        uint8_t v = base[i];
+        if (v != expected) {
+            out_offsets[count] = i;
+            out_values[count]  = v;
             count++;
         }
     }
     return count;
-}
-
-/* ── Memory timing (cache hit/miss oracle) ──────────────────────────── */
-
-/*
- * time_access_ns: measures nanoseconds to read one address.
- * Cache miss (DRAM hit) ~ 100–200 ns; cache hit ~ 1–5 ns.
- */
-uint64_t time_access_ns(volatile uint8_t *addr) {
-    struct timespec t0, t1;
-    clflush_addr(addr);
-    mfence();
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    (void)*addr;
-    mfence();
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    return (uint64_t)(t1.tv_sec  - t0.tv_sec)  * 1000000000ULL
-         + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
 }
